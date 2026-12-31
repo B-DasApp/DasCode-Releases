@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   NPM_REPOSITORY_URL,
@@ -13,6 +18,7 @@ import {
   resolveReleaseVersion,
   validateReleaseRequest,
   validateManifest,
+  validateBundleDirectory,
   validateNpmMetadata,
   validateWebConfig,
 } from "../scripts/lib/release-contract.mjs";
@@ -371,10 +377,10 @@ test("requires the exact version-bound selected CLI archive targets", () => {
   assert.throws(() => validateManifest(missingTarget, expected), /files count is invalid/);
 });
 
-test("requires the exact reviewed Vercel channel router", () => {
+function webConfig() {
   const cookie = (channel) =>
     `dascode_web_channel=${channel}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax`;
-  const config = {
+  return {
     version: 3,
     routes: [
       { src: "/__dascode/channel", has: [{ type: "query", key: "channel", value: "nightly" }], headers: { Location: "/", "Set-Cookie": cookie("nightly") }, status: 302 },
@@ -385,8 +391,70 @@ test("requires the exact reviewed Vercel channel router", () => {
       { src: "/(.*)", dest: "/index.html" },
     ],
   };
+}
+
+test("requires the exact reviewed Vercel channel router", () => {
+  const config = webConfig();
   assert.doesNotThrow(() => validateWebConfig(config));
   const malicious = structuredClone(config);
   malicious.routes[3].dest = "https://example.invalid/$1";
   assert.throws(() => validateWebConfig(malicious), /channel-isolated routes/);
+});
+
+test("partial downloads require the acquired checksum pin, exact inventory and verified bytes", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "release-inputs-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const bundle = join(root, "bundle");
+  mkdirSync(bundle);
+  const pkg = join(root, "package");
+  mkdirSync(join(pkg, "bin"), { recursive: true });
+  mkdirSync(join(pkg, "dist"));
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({
+    name: "@das-org/dascode", version, bin: { dascode: "./bin/dascode.mjs" },
+    repository: { type: "git", url: NPM_REPOSITORY_URL },
+  }));
+  writeFileSync(join(pkg, "bin/dascode.mjs"), "launcher", { mode: 0o755 });
+  writeFileSync(join(pkg, "dist/bin.mjs"), "entry");
+  const output = join(root, ".vercel/output");
+  mkdirSync(join(output, "static/__dascode"), { recursive: true });
+  writeFileSync(join(output, "config.json"), JSON.stringify(webConfig()));
+  writeFileSync(join(output, "static/__dascode/release.json"), JSON.stringify({
+    schemaVersion: 1, channel: "nightly", version, sourceSha,
+  }));
+  const value = manifest();
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const archives = new Map();
+  for (const [role, dir] of [["npm-package", "package"], ["web-prebuilt", ".vercel"]]) {
+    const file = value.files.find((entry) => entry.role === role);
+    const bytes = execFileSync("tar", ["-czf", "-", "-C", root, dir]);
+    file.sha256 = sha256(bytes);
+    file.size = bytes.length;
+    archives.set(file.path, bytes);
+  }
+  const json = JSON.stringify(value);
+  const sums = [`${sha256(json)}  release-manifest.json`, ...value.files.map((file) => `${file.sha256}  ${file.path}`)].join("\n") + "\n";
+  const sumsSha256 = sha256(sums);
+  const metadata = { scope: "metadata", sumsSha256 };
+  const inputs = { scope: "inputs", sumsSha256 };
+  writeFileSync(join(bundle, "release-manifest.json"), json);
+  writeFileSync(join(bundle, "SHA256SUMS"), sums);
+  assert.deepEqual(await validateBundleDirectory(bundle, expected, metadata), value);
+  await assert.rejects(validateBundleDirectory(bundle, expected, { scope: "metadata" }), /digest mismatch/);
+  await assert.rejects(validateBundleDirectory(bundle, expected, inputs), /missing or unlisted/);
+  await assert.rejects(validateBundleDirectory(bundle, { ...expected, workerRunId: "999" }, metadata), /worker run ID/);
+  const altered = sums.replace("1".repeat(64), "0".repeat(64));
+  writeFileSync(join(bundle, "SHA256SUMS"), altered);
+  await assert.rejects(validateBundleDirectory(bundle, expected, metadata), /digest mismatch/);
+  await assert.rejects(validateBundleDirectory(bundle, expected, { ...metadata, sumsSha256: sha256(altered) }), /disagrees/);
+  writeFileSync(join(bundle, "SHA256SUMS"), sums);
+  for (const [path, bytes] of archives) {
+    mkdirSync(join(bundle, path.split("/")[0]));
+    writeFileSync(join(bundle, path), bytes);
+  }
+  assert.deepEqual(await validateBundleDirectory(bundle, expected, inputs), value);
+  await assert.rejects(validateBundleDirectory(bundle, expected), /missing or unlisted/);
+  await assert.rejects(validateBundleDirectory(bundle, expected, metadata), /missing or unlisted/);
+  const webPath = join(bundle, "web/vercel-prebuilt.tgz");
+  writeFileSync(webPath, Buffer.alloc(readFileSync(webPath).length));
+  await assert.rejects(validateBundleDirectory(bundle, expected, inputs), /hash mismatch/);
 });

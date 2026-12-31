@@ -4,6 +4,7 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   filesForRoles,
+  sha256File,
   validateBundleDirectory,
 } from "./lib/release-contract.mjs";
 
@@ -43,7 +44,7 @@ async function main() {
     controllerRunAttempt: required(args, "controller-run-attempt"),
     controllerWorkflowSha: required(args, "controller-workflow-sha"),
     markerSha: null,
-  });
+  }, { scope: args.get("scope"), sumsSha256: args.get("sums-sha256") });
   const npmPath = filesForRoles(manifest, ["npm-package"])[0];
   const webPath = filesForRoles(manifest, ["web-prebuilt"])[0];
   const desktopPaths = manifest.files
@@ -52,6 +53,7 @@ async function main() {
   const outputPath = args.get("github-output");
   if (outputPath) {
     const outputs = {
+      sums_sha256: await sha256File(join(root, "SHA256SUMS")),
       tag: manifest.release.tag,
       version: manifest.release.version,
       npm_dist_tag: manifest.release.npmDistTag,

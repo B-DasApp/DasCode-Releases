@@ -67,6 +67,31 @@ def main() -> None:
     approve = text.split("  approve:\n", 1)[1].split("  publish-npm:\n", 1)[0]
     prepare_npm = prepare_npm.split("  check-relay:\n", 1)[0]
     check_relay = text.split("  check-relay:\n", 1)[1].split("  approve:\n", 1)[0]
+    acquire = text.split("  acquire:\n", 1)[1].split("  prepare-npm:\n", 1)[0]
+    if "--scope" in acquire or "sums_sha256: ${{ steps.bundle.outputs.sums_sha256 }}" not in acquire:
+        raise SystemExit("acquisition must verify all payloads and freeze the checksum list")
+    if '--sums-sha256 "${{ needs.acquire.outputs.sums_sha256 }}"' not in prepare_npm:
+        raise SystemExit("downloads must use the acquisition checksum pin")
+    for job, scope, parts in (
+        (prepare_npm, "inputs", ["metadata", "inputs"]),
+        (publish_github, "full", ["metadata", "inputs", "native"]),
+        (publish_web, "inputs", ["metadata", "inputs"]),
+        (verify_publication, "metadata", ["metadata"]),
+    ):
+        ids = ",".join("${{ needs.acquire.outputs." + part + "_id }}" for part in parts)
+        if f"artifact-ids: {ids}\n" not in job or f"BUNDLE_SCOPE: {scope}\n" not in job:
+            raise SystemExit(f"release downloads must match their verified scope: {scope}")
+        if job != prepare_npm and "run: *validate-download" not in job:
+            raise SystemExit("all publication downloads must run the shared pinned validator")
+    if not (publish_web.index("npm ci --ignore-scripts --no-audit &") <
+            publish_web.index("scripts/safe-extract-tar.py") <
+            publish_web.index("scripts/prepare-npm-publication.mjs") <
+            publish_web.index('wait "$tools_pid"') <
+            publish_web.index('wait "$extract_pid"') <
+            publish_web.index('exit "$status"') <
+            publish_web.index("verify-npm-publication.mjs --phase after") <
+            publish_web.index("secrets.VERCEL_TOKEN")):
+        raise SystemExit("web deployment requires completed preparation and a fresh channel check")
     if "environment: source-reader" not in check_relay or "permission-actions: read" not in check_relay or "permission-actions: write" in check_relay:
         raise SystemExit("the relay readiness check must use the read-only source-reader token")
     if "needs.check-relay.result == 'success'" not in approve:
@@ -137,7 +162,7 @@ def main() -> None:
     ):
         if forbidden in contract_text:
             raise SystemExit(f"release contract must keep macOS payloads DMG-only: {forbidden}")
-    for marker in ("releaseAssetPaths", "const assetPaths = releaseAssetPaths(root, manifest)"):
+    for marker in ("const groups = releaseAssetGroups(root, manifest)", "await uploadMissingAssets(groups, existing,"):
         if marker not in publisher_text:
             raise SystemExit(f"GitHub publisher is missing deterministic asset-order policy: {marker}")
     if 'file.role === "cli-archive"' not in contract_text:

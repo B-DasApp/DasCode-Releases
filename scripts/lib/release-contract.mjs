@@ -191,7 +191,7 @@ export function releaseAssetNames(paths) {
   return paths.map((path) => basename(path));
 }
 
-export function releaseAssetPaths(root, manifest) {
+export function releaseAssetGroups(root, manifest) {
   const entries = [
     { path: join(root, "release-manifest.json"), role: "release-metadata" },
     { path: join(root, "SHA256SUMS"), role: "release-metadata" },
@@ -199,16 +199,17 @@ export function releaseAssetPaths(root, manifest) {
       .filter((file) => file.role.startsWith("desktop-") || file.role === "cli-archive")
       .map((file) => ({ path: join(root, file.path), role: file.role })),
   ];
+  const groups = [];
   for (const entry of entries) {
-    invariant(releaseAssetRoleOrder.has(entry.role), `Unsupported public release asset role: ${entry.role}.`);
+    const priority = releaseAssetRoleOrder.get(entry.role);
+    invariant(priority !== undefined, `Unsupported public release asset role: ${entry.role}.`);
+    (groups[priority] ??= []).push(entry.path);
   }
-  return entries
-    .sort((left, right) => {
-      const priority = releaseAssetRoleOrder.get(left.role) - releaseAssetRoleOrder.get(right.role);
-      if (priority !== 0) return priority;
-      return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
-    })
-    .map((entry) => entry.path);
+  return groups.filter(Boolean).map((group) => group.sort());
+}
+
+export function releaseAssetPaths(root, manifest) {
+  return releaseAssetGroups(root, manifest).flat();
 }
 
 function validatePath(path) {
@@ -615,7 +616,10 @@ export function validateWebArchive(path, expected) {
   validateWebReleaseMarker(inspected.release, expected);
 }
 
-export async function validateBundleDirectory(root, expected) {
+// Acquisition and GitHub publication always verify every payload. Smaller
+// downloads must be bound to the exact checksum list from full acquisition.
+export async function validateBundleDirectory(root, expected, { scope = "full", sumsSha256 } = {}) {
+  invariant(["full", "inputs", "metadata"].includes(scope), "Unknown bundle scope.");
   const absoluteRoot = resolve(root);
   const actualFiles = listFiles(absoluteRoot);
   invariant(actualFiles.includes("release-manifest.json"), "Bundle has no release-manifest.json.");
@@ -624,13 +628,22 @@ export async function validateBundleDirectory(root, expected) {
     JSON.parse(readFileSync(join(absoluteRoot, "release-manifest.json"), "utf8")),
     expected,
   );
-  const sums = parseSha256Sums(readFileSync(join(absoluteRoot, "SHA256SUMS"), "utf8"));
-  const expectedFiles = ["SHA256SUMS", "release-manifest.json", ...manifest.files.map((file) => file.path)].sort();
+  const sumsBytes = readFileSync(join(absoluteRoot, "SHA256SUMS"));
+  if (scope !== "full" || sumsSha256 !== undefined) {
+    invariant(createHash("sha256").update(sumsBytes).digest("hex") === sumsSha256, "Acquired SHA256SUMS digest mismatch.");
+  }
+  const sums = parseSha256Sums(sumsBytes.toString("utf8"));
+  const payloads = manifest.files.filter((file) =>
+    scope === "full" || (scope === "inputs" && ["npm-package", "web-prebuilt"].includes(file.role)),
+  );
+  const expectedFiles = ["SHA256SUMS", "release-manifest.json", ...payloads.map((file) => file.path)].sort();
   invariant(JSON.stringify(actualFiles) === JSON.stringify(expectedFiles), "Bundle contains missing or unlisted files.");
   invariant(sums.size === manifest.files.length + 1, "SHA256SUMS file count mismatch.");
   invariant(sums.get("release-manifest.json") === await sha256File(join(absoluteRoot, "release-manifest.json")), "Manifest checksum mismatch.");
   for (const file of manifest.files) {
     invariant(sums.get(file.path) === file.sha256, `SHA256SUMS disagrees for ${file.path}.`);
+  }
+  for (const file of payloads) {
     const absolute = resolve(absoluteRoot, file.path);
     invariant(absolute.startsWith(`${absoluteRoot}${sep}`), `Bundle path escapes root: ${file.path}.`);
     const stat = lstatSync(absolute);
@@ -638,8 +651,11 @@ export async function validateBundleDirectory(root, expected) {
     invariant((await sha256File(absolute)) === file.sha256, `File hash mismatch for ${file.path}.`);
     if (file.sha512 !== undefined) invariant((await sha512File(absolute)) === file.sha512, `File SHA-512 mismatch for ${file.path}.`);
   }
-  const updaterFile = manifest.files.find((file) => file.role === "desktop-updater-manifest");
-  validateWindowsUpdaterMetadata(readFileSync(join(absoluteRoot, updaterFile.path), "utf8"), manifest, absoluteRoot);
+  if (scope === "metadata") return manifest;
+  if (scope === "full") {
+    const updaterFile = manifest.files.find((file) => file.role === "desktop-updater-manifest");
+    validateWindowsUpdaterMetadata(readFileSync(join(absoluteRoot, updaterFile.path), "utf8"), manifest, absoluteRoot);
+  }
   const npmFile = manifest.files.find((file) => file.role === "npm-package");
   const webFile = manifest.files.find((file) => file.role === "web-prebuilt");
   validateNpmArchive(join(absoluteRoot, npmFile.path), expected.version, expected.desktopTargets);

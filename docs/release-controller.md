@@ -35,8 +35,8 @@ bridge before cutover; do not restore a credential to unprotected private workfl
   release is intentionally unsupported because it could replace the latest Nightly prerelease while
   omitting the Windows updater manifest.
   A credential-free job turns the verified npm payload into a frozen canonical artifact and passes
-  its SHA-512 separately; the OIDC job verifies that identity. GitHub and Vercel each download the
-  full immutable bundle from this controller run and repeat its validation before using it.
+  its SHA-512 separately. The OIDC job verifies that identity. GitHub repeats full bundle
+  validation, and Vercel revalidates the npm and web archives against the same pinned checksums.
 - The controller never checks out or executes private source. It safely extracts and canonically
   repacks the validated npm payload with lifecycle scripts/config forbidden and `--ignore-scripts`.
   Vercel receives only static Build Output;
@@ -225,9 +225,11 @@ Updating `.github/workflows/release-worker.yml` on `dascode/main` alone does not
 Promote the reviewed worker to the control ref and update `WORKER_CONTROL_SHA` together while
 release dispatch is paused; resume only after the protected controller validation passes.
 
-The worker runs non-server tests and three server shards alongside native builds after its short
-shared client build. Windows packaging waits only for the Linux x64 WSL archive; final assembly
-still requires every test and every selected archive to pass.
+The worker pin determines test scheduling. After the scheduling upgrade, package tests,
+two web shards and eight server shards can start alongside the shared client build after
+preflight. The worker can reuse verified full test results from the exact release tree.
+Windows packaging still waits for the Linux x64 WSL archive. Assembly requires verified test
+coverage and successful builds of every selected archive.
 
 GitHub cannot cancel a whole run when one job fails, so the controller does it. Every 15 seconds the
 wait step also reads the worker's job results. When any job concludes with anything other than
@@ -238,6 +240,34 @@ fresh Actions-write token after re-verifying its identity. That step also runs w
 run itself fails or is cancelled. Worker logs are never retrieved. The acquisition job waits at
 most two 45-minute phases and has a 110-minute limit.
 
+Acquisition validates the complete private ZIP and pins the SHA-256 of `SHA256SUMS` in a job
+output. It uploads three disjoint, uncompressed Actions artifacts for 30 days. Each download
+selects exact artifact IDs from acquisition. For recovery, keep all three artifacts from that run.
+
+| Artifact contents | Consumers |
+| --- | --- |
+| Manifest and checksums | npm preparation, GitHub, web, final verification |
+| npm and web archives | npm preparation, GitHub, web |
+| Desktop files and CLI archives | GitHub only |
+
+With the [December 30 release manifest](https://github.com/B-DasApp/DasCode-Releases/releases/download/v0.0.37-nightly.20261230.151/release-manifest.json),
+the four jobs previously downloaded 5.85 GB of payloads. One full download and two npm/web
+downloads would transfer 1.63 GB, saving 72% before archive overhead and metadata.
+
+Every consumer above verifies the pinned checksum list, the complete manifest identity and every
+manifest digest entry. It rejects missing or extra files in its download and checks every
+downloaded payload's size and hashes. The GitHub publisher repeats the full archive and updater
+checks before minting the release token. It hashes the local assets while listing releases and
+streams up to three missing assets concurrently within each [upload stage](artifact-contract.md).
+If a write fails, queued uploads stop and in-flight writes settle. On rerun, already uploaded files
+must match by name, state, size and digest. A partial or mismatched asset blocks the release.
+The publisher lists and checks the entire draft again before making it public.
+
+Only after GitHub and npm succeed does the web job run three independent tasks in parallel. It
+installs the locked Vercel tools, safely extracts the verified static archive and reproduces the
+canonical npm package. All three must finish successfully before the final npm channel check.
+Only the following deployment step receives Vercel secrets.
+
 Controller GitHub API reads (worker polling, artifact listing, release and tag reads) retry network
 errors, timeouts and HTTP 429/5xx three times with 1, 3 and 9 second backoff. Writes are never
 retried. A freshly created release tag is re-read up to six times before the strict tag check runs.
@@ -246,12 +276,21 @@ REST digest comparison is final and is never retried.
 
 npm verification reads only the exact version's metadata and the channel dist-tags. Both requests
 are unauthenticated, cache-revalidated GETs. The verifier reports attempt counts, elapsed time, and
-whether the version, tag, or registry request is pending. Transient failures retry within fixed
-bounds. Integrity mismatch, invalid metadata, or a newer channel tag fails closed; a successful
-verification still requires the frozen tarball's exact integrity and the exact requested tag.
+whether the version, tag, or registry request is pending. After publication, a pending registry
+snapshot gets early follow-ups after one and two seconds, then five-second intervals. Transient
+request failures retain a five-second minimum delay and respect longer `Retry-After` values
+within the deadline. Integrity mismatch, invalid metadata, or a newer channel tag fails closed.
+Success requires the frozen tarball's exact integrity and the exact requested tag.
 
 The post-publication verification window is 15 minutes, and the npm publication job allows 20
 minutes to include setup and publishing. These are limits, not fixed waits: verification returns
 as soon as the required registry state is visible. A slow registry update does not justify
 skipping verification or republishing the package. Retry only the failed publication jobs using
-the original immutable bundle when recovering an interrupted release.
+the original immutable artifacts when recovering an interrupted release.
+
+To diagnose a long wait, compare the first pending attempt with the registry package document's
+`time[version]` and the successful attempt. In the [December 30 nightly](https://github.com/B-DasApp/DasCode-Releases/actions/runs/52815908373/job/163508224190),
+verification began at 19:16:43 UTC. The [registry](https://registry.npmjs.org/@das-org%2Fdascode)
+timestamps `0.0.37-nightly.20261230.151` at 19:19:19 UTC, and the verifier succeeded at 19:19:24.
+Faster polling can trim detection time once a version appears. It cannot remove the preceding
+registry delay.

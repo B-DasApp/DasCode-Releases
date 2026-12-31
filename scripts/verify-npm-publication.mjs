@@ -15,6 +15,8 @@ const publicationVerificationTimeoutMs = 15 * 60_000;
 const prepublicationVerificationTimeoutMs = 30_000;
 const registryRequestTimeoutMs = 15_000;
 const retryIntervalMs = 5_000;
+// Catch fast propagation without sustained extra load during long registry delays.
+const initialVisibilityDelaysMs = [1_000, 2_000];
 
 function numericComponents(version, distTag) {
   if (!supportedDistTags.has(distTag)) {
@@ -215,7 +217,7 @@ export async function verifyNpmPublication({
     phase === "after"
       ? publicationVerificationTimeoutMs
       : prepublicationVerificationTimeoutMs,
-  intervalMs = retryIntervalMs,
+  intervalMs,
   requestTimeoutMs = registryRequestTimeoutMs,
 }) {
   if (phase !== "before" && phase !== "after") {
@@ -236,17 +238,20 @@ export async function verifyNpmPublication({
     }
     attempt += 1;
     let result;
-    let retryAfterMs = 0;
+    let delayMs = intervalMs ?? retryIntervalMs;
     try {
       const snapshot = await readRegistry(
         version,
         Math.min(requestTimeoutMs, Math.max(1, remainingBeforeRequest)),
       );
       result = evaluateSnapshot(snapshot, { phase, version, distTag, integrity });
+      if (phase === "after" && intervalMs === undefined) {
+        delayMs = initialVisibilityDelaysMs[attempt - 1] ?? retryIntervalMs;
+      }
     } catch (error) {
       if (!(error instanceof TransientRegistryError)) throw error;
       lastPendingReason = error.message;
-      retryAfterMs = error.retryAfterMs;
+      delayMs = Math.max(delayMs, error.retryAfterMs);
       result = { status: "pending", reason: lastPendingReason };
     }
 
@@ -268,7 +273,7 @@ export async function verifyNpmPublication({
         `Timed out verifying npm publication after ${elapsedLabel(now() - startedAt)} and ${attempt} attempts; last pending reason: ${lastPendingReason}.`,
       );
     }
-    await sleep(Math.min(remaining, Math.max(intervalMs, retryAfterMs)));
+    await sleep(Math.min(remaining, delayMs));
   }
 }
 

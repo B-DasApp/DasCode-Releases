@@ -106,9 +106,10 @@ filename/URL, size, and both SHA-512 fields to match the single installer and it
 There is no macOS updater manifest, ZIP, or blockmap. Case-colliding or additional files are rejected.
 
 The GitHub publisher uploads desktop installers and all selected CLI archives first, then the Windows
-blockmap, then `SHA256SUMS` and the JSON manifest, and the Windows updater YAML last. This prevents
-that updater manifest from becoming visible before its payload. The Nightly arm64 DMG is unsigned
-and manual-install-only. Apple signing, notarization, and macOS auto-update are separate future
+blockmap, then `SHA256SUMS` and the JSON manifest, and the Windows updater YAML last. Each stage
+allows at most three simultaneous uploads. The next stage waits for every write in the preceding
+stage to succeed. This prevents the updater manifest from becoming visible before its payload.
+The Nightly arm64 DMG is unsigned and manual-install-only. Apple signing, notarization, and macOS auto-update are separate future
 release-policy changes, not implicit properties of this contract.
 
 The npm archive must contain a regular `package/package.json` for `@das-org/dascode`, the exact

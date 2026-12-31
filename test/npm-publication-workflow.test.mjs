@@ -87,3 +87,23 @@ test("workflow npm verification callers honor the CLI output and integrity contr
     }
   }
 });
+
+test("web preparation waits for every task and propagates each failure before deployment", () => {
+  const block = workflow.split("  publish-web:\n")[1].split("      - id: npm-package\n")[1]
+    .split("        run: |\n")[1].split("      - name: Reconfirm")[0];
+  const command = block.replace(/\$\{\{[^}]+\}\}/gu, "fixture");
+  const stubs = `
+    npm() { echo tools; test "$FAIL" != tools; }
+    python3() { echo extract; test "$FAIL" != extract; }
+    node() { echo pack; test "$FAIL" != pack; }
+  `;
+  for (const fail of ["", "tools", "extract", "pack"]) {
+    const result = spawnSync("bash", ["-c", stubs + command], {
+      env: { FAIL: fail, RUNNER_TEMP: tmpdir(), GITHUB_OUTPUT: "unused" },
+      encoding: "utf8",
+    });
+    assert.ifError(result.error);
+    assert.deepEqual(result.stdout.trim().split("\n").sort(), ["extract", "pack", "tools"]);
+    assert.equal(result.status, fail ? 1 : 0, result.stderr);
+  }
+});

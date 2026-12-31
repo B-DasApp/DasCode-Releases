@@ -242,3 +242,31 @@ test("prepublication check refuses a tag/version split", async () => {
   });
   await assert.rejects(verifyNpmPublication(options), /metadata is unavailable/);
 });
+
+test("checks fast publication early, then returns to the normal bounded visibility cadence", async () => {
+  const options = verificationOptions({
+    intervalMs: undefined,
+    readRegistry: sequenceReader([
+      { metadata: undefined, distTags: { nightly: priorVersion } },
+      { metadata: metadata(), distTags: { nightly: priorVersion } },
+      { metadata: metadata(), distTags: { nightly: priorVersion } },
+      { metadata: metadata(), distTags: { nightly: version } },
+    ]),
+  });
+  assert.deepEqual(await verifyNpmPublication(options), { shouldPublish: false, attempts: 4, elapsedMs: 8_000 });
+  assert.deepEqual(options.clock.sleeps, [1_000, 2_000, 5_000]);
+});
+
+test("fast visibility checks never shorten transient backoff, Retry-After or the deadline", async () => {
+  const options = verificationOptions({
+    intervalMs: undefined,
+    timeoutMs: 13_000,
+    readRegistry: sequenceReader([
+      new TransientRegistryError("network"),
+      new TransientRegistryError("rate limited", 7_000),
+      new TransientRegistryError("busy", 10_000),
+    ]),
+  });
+  await assert.rejects(verifyNpmPublication(options), /after 13\.0s and 3 attempts/);
+  assert.deepEqual(options.clock.sleeps, [5_000, 7_000, 1_000]);
+});
