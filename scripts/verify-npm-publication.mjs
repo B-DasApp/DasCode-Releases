@@ -167,8 +167,12 @@ function evaluateSnapshot({ metadata, distTags }, { phase, version, distTag, int
     assertCandidateAdvances(version, current, distTag);
   }
 
+  if (metadata !== undefined) assertIntegrity(metadata, version, integrity);
+  // A concurrent trusted publish can expose either read first. Staging vetoes
+  // conflicts but never authorizes npm publication or a public alias.
+  if (phase === "stage") return { status: "verified", shouldPublish: false };
+
   if (metadata !== undefined) {
-    assertIntegrity(metadata, version, integrity);
     if (current === version) return { status: "verified", shouldPublish: false };
     if (phase === "after") {
       return {
@@ -220,7 +224,7 @@ export async function verifyNpmPublication({
   intervalMs,
   requestTimeoutMs = registryRequestTimeoutMs,
 }) {
-  if (phase !== "before" && phase !== "after") {
+  if (!["before", "stage", "after"].includes(phase)) {
     throw new Error(`Unsupported npm verification phase: ${phase}.`);
   }
   numericComponents(version, distTag);
@@ -281,9 +285,25 @@ async function main() {
   const version = option("version");
   const distTag = option("dist-tag");
   const phase = option("phase");
-  const bytes = readFileSync(option("tarball"));
-  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  let digest;
+  if (phase === "after" && !process.argv.includes("--tarball")) {
+    // Promotion needs the frozen digest alone. The publisher and stager each
+    // checked their actual tarball against that independent job output.
+    const expected = option("sha512");
+    if (!/^[0-9a-f]{128}$/u.test(expected)) throw new Error("Invalid frozen npm SHA-512.");
+    digest = Buffer.from(expected, "hex");
+  } else {
+    digest = createHash("sha512").update(readFileSync(option("tarball"))).digest();
+    if ((phase === "stage" || process.argv.includes("--sha512")) && digest.toString("hex") !== option("sha512")) {
+      throw new Error("Reproduced npm package differs from the frozen SHA-512.");
+    }
+  }
+  const integrity = `sha512-${digest.toString("base64")}`;
   const result = await verifyNpmPublication({ phase, version, distTag, integrity });
+  if (phase === "stage") {
+    process.stdout.write("No conflicting registry state detected. Public aliases still require full verification.\n");
+    return;
+  }
   if (phase === "before") {
     appendFileSync(
       option("github-output"),

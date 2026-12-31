@@ -28,8 +28,9 @@ bridge before cutover; do not restore a credential to unprotected private workfl
   those bytes. `source-reader` and `production` keep their exact-main branch restriction and their
   secrets but have no required reviewer; every credentialed job `needs` the approval, and reruns of
   failed publication jobs reuse it.
-- `production` holds three ordered publication jobs: a public desktop release, then npm, then
-  Vercel. (The jobs run in that order; earlier text listed npm first.)
+- After approval, `production` publishes the immutable GitHub release first. The npm publisher and
+  static web staging job can then run together. Only the promotion job assigns public aliases,
+  and it requires success from both jobs. Only the npm publisher receives OIDC authority.
   Stable is Windows x64 only. Nightly defaults to Windows x64 only; its maintainer may explicitly
   select `windows-macos` to add one unsigned, manual-install macOS arm64 DMG. A macOS-only channel
   release is intentionally unsupported because it could replace the latest Nightly prerelease while
@@ -156,10 +157,11 @@ rolled-back or still-running relay deploy fails the release before anything is p
 relay (which applies its migrations first), then rerun only the failed jobs. A source commit with no
 relay change passes immediately.
 
-After publication the `verify-publication` job (no environment, no secret) re-reads the public
-release and hosted marker: the release must be published, immutable and the right prerelease kind;
-its asset list, sizes and REST digests must equal the verified bundle and `SHA256SUMS`; and the
-hosted domain (plus `code.bclouder.dev` for Stable) must serve the exact release identity. The final
+After promotion the `verify-publication` job (no environment, no secret) re-reads the public
+release and all hosted markers concurrently. Only GitHub receives the read-only workflow token.
+The release must be published, immutable and the right prerelease kind. Its asset list, sizes and
+REST digests must equal the verified bundle and `SHA256SUMS`. The hosted domain (plus
+`code.bclouder.dev` for Stable) must serve the exact release identity. The final
 `summary` job writes a stage table and, when a stage failed or was cancelled and the optional
 repository secret `RELEASE_ALERT_WEBHOOK` is set, posts one line with the stage name and run URL to
 it (Discord and Slack-compatible).
@@ -226,14 +228,16 @@ Promote the reviewed worker to the control ref and update `WORKER_CONTROL_SHA` t
 release dispatch is paused; resume only after the protected controller validation passes.
 
 The worker pin determines test scheduling. After the scheduling upgrade, package tests,
-two web shards and eight server shards can start alongside the shared client build after
+three web shards and fourteen server shards can start alongside the shared client build after
 preflight. The worker can reuse verified full test results from the exact release tree.
 Windows packaging still waits for the Linux x64 WSL archive. Assembly requires verified test
 coverage and successful builds of every selected archive.
 
-GitHub cannot cancel a whole run when one job fails, so the controller does it. Every 15 seconds the
-wait step also reads the worker's job results. When any job concludes with anything other than
-success, skipped or neutral, the wait step fails with the job and step name (the run-level
+Dispatch checks repository, source commit, workflow and pinned control commit in parallel. Every
+identity must match before the single dispatch request. The controller polls the exact run every
+five seconds, including while its title settles, and reads the larger job listing every 15 seconds
+after identity verification. Each optional job listing has a five-second timeout. When any job
+concludes with anything other than success, skipped or neutral, the wait step fails with the job and step name (the run-level
 conclusion remains authoritative; job data is only an early signal and is ignored when the listing
 is unavailable). A final acquisition step then cancels exactly the dispatched worker run with a
 fresh Actions-write token after re-verifying its identity. That step also runs when the controller
@@ -246,8 +250,8 @@ selects exact artifact IDs from acquisition. For recovery, keep all three artifa
 
 | Artifact contents | Consumers |
 | --- | --- |
-| Manifest and checksums | npm preparation, GitHub, web, final verification |
-| npm and web archives | npm preparation, GitHub, web |
+| Manifest and checksums | npm preparation, GitHub, web staging, final verification |
+| npm and web archives | npm preparation, GitHub, web staging |
 | Desktop files and CLI archives | GitHub only |
 
 With the [December 30 release manifest](https://github.com/B-DasApp/DasCode-Releases/releases/download/v0.0.37-nightly.20261230.151/release-manifest.json),
@@ -256,17 +260,44 @@ downloads would transfer 1.63 GB, saving 72% before archive overhead and metadat
 
 Every consumer above verifies the pinned checksum list, the complete manifest identity and every
 manifest digest entry. It rejects missing or extra files in its download and checks every
-downloaded payload's size and hashes. The GitHub publisher repeats the full archive and updater
-checks before minting the release token. It hashes the local assets while listing releases and
-streams up to three missing assets concurrently within each [upload stage](artifact-contract.md).
+downloaded payload's size and hashes. The installer streams through SHA-256 and SHA-512 in one
+pass. After the web archive passes its own digest check, static inspection can overlap the other
+file checks. The GitHub publisher repeats the full archive and updater checks and compares its
+repacked npm bytes with the frozen digest before minting the release token. It hashes local assets
+while listing releases and streams up to three missing assets concurrently within each [upload stage](artifact-contract.md).
 If a write fails, queued uploads stop and in-flight writes settle. On rerun, already uploaded files
 must match by name, state, size and digest. A partial or mismatched asset blocks the release.
 The publisher lists and checks the entire draft again before making it public.
 
-Only after GitHub and npm succeed does the web job run three independent tasks in parallel. It
-installs the locked Vercel tools, safely extracts the verified static archive and reproduces the
-canonical npm package. All three must finish successfully before the final npm channel check.
-Only the following deployment step receives Vercel secrets.
+The publisher checks immutability immediately, then at 1, 3 and 5 seconds and every five
+seconds thereafter. The last read remains 55 seconds into the retry schedule.
+
+### Web staging and recovery
+
+The 15-minute end-to-end target depends on worker time, approval latency and npm propagation.
+After GitHub publication, `stage-web` overlaps the npm job. It installs the locked Vercel tools,
+safely extracts the verified static archive and reproduces the canonical npm package in parallel.
+All three must finish successfully. Before receiving Vercel credentials the job compares the
+repacked SHA-512 to the frozen digest and rejects a newer npm tag or conflicting version integrity.
+The version and tag may still be propagating independently at this point.
+
+Staging uses `--prebuilt --prod --skip-domain`. It checks the generated deployment's ownership,
+ready state and exact HTTPS marker, then passes its URL, deployment ID and reviewed channel
+domain to promotion. These outputs contain no token or protection bypass. The generated URL
+may be reachable subject to project protection. Staging never assigns a public channel domain.
+
+`publish-web` requires both successful staging and complete npm registry verification. It
+rechecks the staged ID, team, project, target, hostname and protected marker. Immediately before
+each alias write, it independently requires the public npm version's integrity to match the frozen
+SHA-512 and the channel tag to point to this version. The alias API reloads and checks the same
+deployment ID. Stable verifies its direct channel over unauthenticated HTTPS before updating the
+router. Only deployment, protected verification and alias writes receive Vercel credentials.
+
+A failed npm job can leave an unaliased deployment. Rerun only failed jobs in the original run.
+A reused stage must pass the same promotion checks. A newer tag, missing deployment, changed ID
+or wrong marker blocks promotion. Never point a domain at a staging URL by hand.
+
+### Retry limits
 
 Controller GitHub API reads (worker polling, artifact listing, release and tag reads) retry network
 errors, timeouts and HTTP 429/5xx three times with 1, 3 and 9 second backoff. Writes are never

@@ -60,7 +60,9 @@ async function listReleases(token) {
 }
 
 async function requireImmutableRelease(token, releaseId, tag) {
-  for (let attempt = 1; attempt <= 12; attempt += 1) {
+  // Catch fast propagation and keep the original 55-second observation window.
+  const delays = [1_000, 2_000, 2_000, ...Array(10).fill(5_000)];
+  for (let attempt = 0; ; attempt += 1) {
     const response = await api(token, `/repos/${repository}/releases/${releaseId}`);
     const release = await response.json();
     invariant(
@@ -68,7 +70,8 @@ async function requireImmutableRelease(token, releaseId, tag) {
       "Published release identity changed while verifying immutability.",
     );
     if (release.immutable === true) return;
-    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    if (attempt === delays.length) break;
+    await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
   }
   throw new Error(
     "Published release did not become immutable; verify the repository immutable-releases setting.",

@@ -63,7 +63,6 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
 
       - id: request
@@ -487,7 +486,7 @@ jobs:
         name: Reproduce and revalidate npm-owned publication bytes
         run: node scripts/prepare-npm-publication.mjs --archive "$RUNNER_TEMP/release-bundle/${{ steps.bundle.outputs.npm_path }}" --version "${{ steps.bundle.outputs.version }}" --desktop-targets "${{ needs.authorize.outputs.desktop_targets }}" --output-dir "$RUNNER_TEMP/npm-publication" --github-output "$GITHUB_OUTPUT"
       - name: Check npm identity before exposing native assets
-        run: node scripts/verify-npm-publication.mjs --phase before --tarball "${{ steps.npm-package.outputs.path }}" --version "${{ steps.bundle.outputs.version }}" --dist-tag "${{ steps.bundle.outputs.npm_dist_tag }}" --github-output "$GITHUB_OUTPUT"
+        run: node scripts/verify-npm-publication.mjs --phase before --tarball "${{ steps.npm-package.outputs.path }}" --sha512 "${{ needs.prepare-npm.outputs.sha512 }}" --version "${{ steps.bundle.outputs.version }}" --dist-tag "${{ steps.bundle.outputs.npm_dist_tag }}" --github-output "$GITHUB_OUTPUT"
       - id: release-token
         name: Mint production-scoped public release token
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
@@ -502,16 +501,20 @@ jobs:
           GITHUB_TOKEN: ${{ steps.release-token.outputs.token }}
         run: node scripts/publish-github-release.mjs --bundle-dir "$RUNNER_TEMP/release-bundle" --tag "${{ steps.bundle.outputs.tag }}" --target "$GITHUB_SHA" --prerelease "${{ steps.bundle.outputs.prerelease }}" --make-latest "${{ steps.bundle.outputs.make_latest }}"
 
-  publish-web:
-    name: Deploy prebuilt static web release
-    needs: [authorize, acquire, approve, publish-github, publish-npm]
-    if: needs.acquire.result == 'success' && needs.approve.result == 'success' && needs.publish-github.result == 'success' && needs.publish-npm.result == 'success'
+  stage-web:
+    name: Stage static web without moving domains
+    needs: [authorize, acquire, prepare-npm, approve, publish-github]
+    if: needs.acquire.result == 'success' && needs.prepare-npm.result == 'success' && needs.approve.result == 'success' && needs.publish-github.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: production
     permissions:
       contents: read
       id-token: none
+    outputs:
+      deployment_url: ${{ steps.stage.outputs.deployment_url }}
+      deployment_id: ${{ steps.stage.outputs.deployment_id }}
+      hosted_domain: ${{ steps.bundle.outputs.hosted_domain }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -544,9 +547,10 @@ jobs:
           wait "$tools_pid" || status=$?
           wait "$extract_pid" || status=$?
           exit "$status"
-      - name: Reconfirm this run still owns the npm channel
-        run: node scripts/verify-npm-publication.mjs --phase after --tarball "${{ steps.npm-package.outputs.path }}" --version "${{ steps.bundle.outputs.version }}" --dist-tag "${{ steps.bundle.outputs.npm_dist_tag }}"
-      - name: Deploy only the static prebuilt output and verify HTTPS identity
+      - name: Check frozen npm identity and reject a superseded channel before staging
+        run: node scripts/verify-npm-publication.mjs --phase stage --tarball "${{ steps.npm-package.outputs.path }}" --sha512 "${{ needs.prepare-npm.outputs.sha512 }}" --version "${{ needs.authorize.outputs.version }}" --dist-tag "${{ needs.authorize.outputs.npm_dist_tag }}"
+      - id: stage
+        name: Stage only the static prebuilt output and verify HTTPS identity
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
@@ -570,21 +574,61 @@ jobs:
             --channel "$RELEASE_CHANNEL" \
             --version "$RELEASE_VERSION" \
             --source-sha "$RELEASE_SOURCE_SHA" \
-            --verification-key "${RELEASE_SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            --verification-key "${RELEASE_SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --github-output "$GITHUB_OUTPUT"
 
-          verify_release_marker() {
-            node scripts/verify-hosted-marker.mjs --origin "$1" --channel "$RELEASE_CHANNEL" \
-              --version "$RELEASE_VERSION" --source-sha "$RELEASE_SOURCE_SHA" \
-              --verification-key "${RELEASE_SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          }
-
-          domain="${{ steps.bundle.outputs.hosted_domain }}"
-          node scripts/assign-vercel-alias.mjs --deployment-url "$deployment_url" --domain "$domain" --channel "$RELEASE_CHANNEL"
-          verify_release_marker "https://$domain"
-          if [[ "$RELEASE_CHANNEL" == stable ]]; then
-            node scripts/assign-vercel-alias.mjs --deployment-url "$deployment_url" --domain "code.bclouder.dev" --channel "$RELEASE_CHANNEL"
-            verify_release_marker "https://code.bclouder.dev"
-          fi
+  publish-web:
+    name: Promote verified web deployment
+    needs: [authorize, acquire, prepare-npm, approve, publish-github, publish-npm, stage-web]
+    if: needs.acquire.result == 'success' && needs.approve.result == 'success' && needs.publish-github.result == 'success' && needs.publish-npm.result == 'success' && needs.stage-web.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      id-token: none
+    env:
+      DEPLOYMENT_URL: ${{ needs.stage-web.outputs.deployment_url }}
+      DEPLOYMENT_ID: ${{ needs.stage-web.outputs.deployment_id }}
+      RELEASE_CHANNEL: ${{ needs.authorize.outputs.channel }}
+      RELEASE_VERSION: ${{ needs.authorize.outputs.version }}
+      RELEASE_SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+      CHANNEL_DOMAIN: ${{ needs.stage-web.outputs.hosted_domain }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.18.0
+      - name: Reverify staged deployment identity, including on reruns
+        env: &vercel-credentials
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          node scripts/verify-vercel-deployment.mjs \
+            --deployment-url "$DEPLOYMENT_URL" --deployment-id "$DEPLOYMENT_ID" \
+            --channel "$RELEASE_CHANNEL" --version "$RELEASE_VERSION" --source-sha "$RELEASE_SOURCE_SHA" \
+            --verification-key "${RELEASE_SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-promote"
+      - name: Reconfirm this run still owns the npm channel
+        run: &verify-channel node scripts/verify-npm-publication.mjs --phase after --sha512 "${{ needs.prepare-npm.outputs.sha512 }}" --version "${{ needs.authorize.outputs.version }}" --dist-tag "${{ needs.authorize.outputs.npm_dist_tag }}"
+      - name: Assign the channel alias to the exact staged deployment
+        env: *vercel-credentials
+        run: node scripts/assign-vercel-alias.mjs --deployment-url "$DEPLOYMENT_URL" --deployment-id "$DEPLOYMENT_ID" --domain "$CHANNEL_DOMAIN" --channel "$RELEASE_CHANNEL"
+      - name: Verify the public channel without credentials
+        run: node scripts/verify-hosted-marker.mjs --origin "https://$CHANNEL_DOMAIN" --channel "$RELEASE_CHANNEL" --version "$RELEASE_VERSION" --source-sha "$RELEASE_SOURCE_SHA" --verification-key "${RELEASE_SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Reconfirm ownership before promoting the Stable router
+        if: needs.authorize.outputs.channel == 'stable'
+        run: *verify-channel
+      - name: Assign the Stable router
+        if: needs.authorize.outputs.channel == 'stable'
+        env: *vercel-credentials
+        run: node scripts/assign-vercel-alias.mjs --deployment-url "$DEPLOYMENT_URL" --deployment-id "$DEPLOYMENT_ID" --domain "code.bclouder.dev" --channel "$RELEASE_CHANNEL"
+      - name: Verify the public router without credentials
+        if: needs.authorize.outputs.channel == 'stable'
+        run: node scripts/verify-hosted-marker.mjs --origin "https://code.bclouder.dev" --channel "$RELEASE_CHANNEL" --version "$RELEASE_VERSION" --source-sha "$RELEASE_SOURCE_SHA" --verification-key "${RELEASE_SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
   verify-publication:
     name: Verify the public release end to end
@@ -619,7 +663,7 @@ jobs:
 
   summary:
     name: Release status
-    needs: [authorize, acquire, prepare-npm, check-relay, approve, publish-github, publish-npm, publish-web, verify-publication]
+    needs: [authorize, acquire, prepare-npm, check-relay, approve, publish-github, publish-npm, stage-web, publish-web, verify-publication]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

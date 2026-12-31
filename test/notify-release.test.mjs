@@ -8,7 +8,7 @@ import { alertMessage, notify, summarizeStages } from "../scripts/notify-release
 const ok = (result = "success") => ({ result });
 const allSuccess = {
   authorize: ok(), acquire: ok(), "prepare-npm": ok(), "check-relay": ok(), approve: ok(),
-  "publish-github": ok(), "publish-npm": ok(), "publish-web": ok(), "verify-publication": ok(),
+  "publish-github": ok(), "publish-npm": ok(), "stage-web": ok(), "publish-web": ok(), "verify-publication": ok(),
 };
 const runUrl = "https://github.com/B-DasApp/DasCode-Releases/actions/runs/1";
 
@@ -16,6 +16,7 @@ test("the first failed or cancelled stage in pipeline order is reported", () => 
   assert.equal(summarizeStages(allSuccess).failed, undefined);
   const failed = summarizeStages({ ...allSuccess, "publish-npm": ok("failure"), "publish-web": ok("skipped") }).failed;
   assert.equal(failed.name, "Publish npm package");
+  assert.equal(summarizeStages({ ...allSuccess, "stage-web": ok("failure") }).failed.name, "Stage hosted web");
   assert.equal(summarizeStages({ ...allSuccess, acquire: ok("cancelled") }).failed.result, "cancelled");
 });
 

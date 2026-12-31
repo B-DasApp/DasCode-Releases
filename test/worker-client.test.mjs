@@ -11,6 +11,7 @@ import {
 import {
   WORKER_RUN_TITLE_SETTLEMENT_MS,
   cancelRun,
+  dispatch,
   findFatalJob,
   sanitizeLabel,
   validatePolledRun,
@@ -354,4 +355,79 @@ test("cancelling fails when the worker run never becomes visible", async () => {
       assert.equal(calls.some((call) => call.method === "POST"), false);
     },
   );
+});
+
+test("dispatch starts all identity reads together and never writes for a moved ref", async (t) => {
+  const args = waitArgs();
+  for (const name of [
+    "version", "controller-repository", "controller-run-id", "controller-run-attempt", "controller-workflow-sha",
+    "relay-url", "clerk-publishable-key", "clerk-jwt-template", "clerk-cli-oauth-client-id",
+    "posthog-key", "posthog-host", "relay-client-otlp-traces-url", "relay-client-otlp-traces-dataset",
+    "relay-client-otlp-traces-token", "hosted-router-url", "hosted-latest-domain", "hosted-nightly-domain",
+  ]) args.set(name, "fixture");
+  const root = `/repos/${SOURCE_REPOSITORY}`;
+  const sourcePath = `${root}/commits/${encodeURIComponent(args.get("source-ref"))}`;
+  const controlPath = `${root}/commits/${encodeURIComponent(WORKER_CONTROL_REF)}`;
+  const workflowPath = `${root}/actions/workflows/${WORKER_WORKFLOW_ID}`;
+  const records = new Map([
+    [root, { id: SOURCE_REPOSITORY_ID, full_name: SOURCE_REPOSITORY }],
+    [sourcePath, { sha: args.get("source-sha") }],
+    [controlPath, { sha: WORKER_CONTROL_SHA }],
+    [workflowPath, { id: WORKER_WORKFLOW_ID, path: WORKER_WORKFLOW_PATH, state: "active" }],
+  ]);
+  let reads = 0;
+  let writes = 0;
+  const gate = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    if (init.method === "POST") {
+      writes++;
+      assert.equal(path, `${workflowPath}/dispatches`);
+      const body = JSON.parse(init.body);
+      assert.equal(body.inputs.worker_sha, WORKER_CONTROL_SHA);
+      assert.equal(body.inputs.source_sha, args.get("source-sha"));
+      assert.equal(body.return_run_details, true);
+      return Response.json({ workflow_run_id: expected.runId });
+    }
+    reads++;
+    await gate.promise;
+    return Response.json(records.get(path));
+  });
+  const result = dispatch("token", args);
+  assert.equal(reads, 4);
+  assert.equal(writes, 0);
+  gate.resolve();
+  await result;
+  assert.equal(writes, 1);
+  records.set(controlPath, { sha: "0".repeat(40) });
+  await assert.rejects(dispatch("token", args), /worker-control ref moved/);
+  records.set(controlPath, { sha: WORKER_CONTROL_SHA });
+  records.set(sourcePath, { sha: "0".repeat(40) });
+  await assert.rejects(dispatch("token", args), /no longer resolves/);
+  assert.equal(writes, 1);
+});
+
+test("run completion polls every five seconds and nested job reads stay spaced apart", async () => {
+  let time = 0;
+  const polls = [];
+  const listings = [];
+  await withFetch((path) => {
+    if (path.includes("/jobs")) {
+      listings.push(time);
+      return { status: 503 };
+    }
+    polls.push(time);
+    const status = time === 0 ? "queued" : time < 25_000 ? "in_progress" : "completed";
+    return { json: workerRun({
+      status,
+      display_title: time === 0 ? "settling" : waitTitle,
+      conclusion: status === "completed" ? "success" : null,
+    }) };
+  }, () => waitForRun("token", waitArgs(), {
+    now: () => time,
+    sleep: async (delay) => { time += delay; },
+  }));
+  assert.deepEqual(polls, [0, 5_000, 10_000, 15_000, 20_000, 25_000]);
+  assert.deepEqual(listings, [5_000, 20_000]);
+  assert.equal(time, 25_000);
 });

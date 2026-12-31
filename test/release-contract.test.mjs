@@ -401,7 +401,7 @@ test("requires the exact reviewed Vercel channel router", () => {
   assert.throws(() => validateWebConfig(malicious), /channel-isolated routes/);
 });
 
-test("partial downloads require the acquired checksum pin, exact inventory and verified bytes", async (t) => {
+test("partial and full downloads verify the checksum pin, exact inventory and payload digests", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "release-inputs-"));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const bundle = join(root, "bundle");
@@ -457,4 +457,32 @@ test("partial downloads require the acquired checksum pin, exact inventory and v
   const webPath = join(bundle, "web/vercel-prebuilt.tgz");
   writeFileSync(webPath, Buffer.alloc(readFileSync(webPath).length));
   await assert.rejects(validateBundleDirectory(bundle, expected, inputs), /hash mismatch/);
+  writeFileSync(webPath, archives.get("web/vercel-prebuilt.tgz"));
+
+  const full = structuredClone(value);
+  mkdirSync(join(bundle, "desktop"));
+  const installer = full.files.find((file) => file.role === "desktop-installer");
+  const installerBytes = Buffer.alloc(installer.size);
+  installer.sha512 = createHash("sha512").update(installerBytes).digest("base64");
+  for (const file of full.files) {
+    if (archives.has(file.path)) continue;
+    const bytes = file.role === "desktop-updater-manifest"
+      ? Buffer.from(`version: ${version}\nfiles:\n  - url: DasCode.exe\n    sha512: ${installer.sha512}\n    size: 10\npath: DasCode.exe\nsha512: ${installer.sha512}\n`)
+      : Buffer.alloc(file.size);
+    file.sha256 = sha256(bytes);
+    file.size = bytes.length;
+    writeFileSync(join(bundle, file.path), bytes);
+  }
+  function writeFullMetadata() {
+    const text = JSON.stringify(full);
+    writeFileSync(join(bundle, "release-manifest.json"), text);
+    writeFileSync(join(bundle, "SHA256SUMS"), [
+      `${sha256(text)}  release-manifest.json`, ...full.files.map((file) => `${file.sha256}  ${file.path}`),
+    ].join("\n") + "\n");
+  }
+  writeFullMetadata();
+  assert.deepEqual(await validateBundleDirectory(bundle, expected), full);
+  installer.sha512 = installerSha512;
+  writeFullMetadata();
+  await assert.rejects(validateBundleDirectory(bundle, expected), /File SHA-512 mismatch/);
 });

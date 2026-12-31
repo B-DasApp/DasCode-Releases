@@ -270,3 +270,14 @@ test("fast visibility checks never shorten transient backoff, Retry-After or the
   await assert.rejects(verifyNpmPublication(options), /after 13\.0s and 3 attempts/);
   assert.deepEqual(options.clock.sleeps, [5_000, 7_000, 1_000]);
 });
+
+test("staging tolerates propagation in either order without granting publication", async () => {
+  for (const snapshot of [
+    { metadata: metadata(), distTags: { nightly: priorVersion } },
+    { metadata: undefined, distTags: { nightly: version } },
+  ]) {
+    const options = verificationOptions({ phase: "stage", readRegistry: async () => snapshot });
+    assert.deepEqual(await verifyNpmPublication(options), { shouldPublish: false, attempts: 1, elapsedMs: 0 });
+    await assert.rejects(verifyNpmPublication({ ...options, phase: "after" }), /Timed out/);
+  }
+});

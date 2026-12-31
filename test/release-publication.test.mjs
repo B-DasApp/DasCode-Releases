@@ -125,7 +125,7 @@ test("the hosted marker fails closed after bounded attempts", async () => {
   assert.equal(calls, 4);
 });
 
-test("publication verification checks the release, then the hosted identity", async () => {
+test("publication verification checks the release and the hosted identity", async () => {
   const bundleDir = mkdtempSync(join(tmpdir(), "publication-"));
   writeFileSync(join(bundleDir, "release-manifest.json"), manifestText);
   writeFileSync(join(bundleDir, "SHA256SUMS"), sumsText);
@@ -141,6 +141,37 @@ test("publication verification checks the release, then the hosted identity", as
   assert.deepEqual(result, { assets: 6, origins: ["https://nightly.code.bclouder.dev"] });
   assert.match(requested[0], /repos\/B-DasApp\/DasCode-Releases\/releases\/tags\/v0\.0\.40-nightly/u);
   assert.equal(requested.length, 2);
+});
+
+test("Stable final verification starts all reads together and keeps GitHub credentials isolated", async () => {
+  const bundleDir = mkdtempSync(join(tmpdir(), "publication-"));
+  const stable = {
+    ...manifest,
+    channel: "stable",
+    release: { ...manifest.release, hostedDomain: "latest.code.bclouder.dev", prerelease: false },
+  };
+  writeFileSync(join(bundleDir, "release-manifest.json"), JSON.stringify(stable));
+  writeFileSync(join(bundleDir, "SHA256SUMS"), sumsText);
+  const responses = new Map();
+  const verification = verifyPublication({
+    bundleDir,
+    token: "github-only",
+    hostedOptions: { attempts: 1 },
+    fetchImpl: (url, init) => {
+      const host = new URL(url).hostname;
+      const response = Promise.withResolvers();
+      responses.set(host, { ...response, authorization: init.headers.Authorization });
+      return response.promise;
+    },
+  });
+  assert.equal(responses.size, 3);
+  assert.equal(responses.get("api.github.com").authorization, "Bearer github-only");
+  responses.get("api.github.com").resolve(Response.json(publishedRelease({ prerelease: false })));
+  for (const host of ["latest.code.bclouder.dev", "code.bclouder.dev"]) {
+    assert.equal(responses.get(host).authorization, undefined);
+    responses.get(host).resolve(Response.json({ ...marker, channel: "stable", sourceSha: host.startsWith("latest.") ? sha : "b".repeat(40) }));
+  }
+  await assert.rejects(verification, /https:\/\/code\.bclouder\.dev did not serve/);
 });
 
 test("a missing published release fails verification", async () => {

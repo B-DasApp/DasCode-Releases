@@ -21,6 +21,8 @@ const preActiveRunStatuses = new Set(["queued", "pending", "requested", "waiting
 // A completed job with any other conclusion means the final bundle can never be assembled.
 const nonFatalJobConclusions = new Set(["success", "skipped", "neutral"]);
 const maxJobsPerPage = 100;
+const runPollMs = 5_000;
+const jobsPollMs = 15_000;
 
 function options(argv) {
   const values = new Map();
@@ -154,7 +156,7 @@ async function readFatalJob(token, runId) {
     {},
     [200],
     // An early signal must not slow the poll; the next 15 s poll is its retry.
-    { delaysMs: [] },
+    { delaysMs: [], timeoutMs: runPollMs },
   );
   const body = await response.json();
   // Job data is only an early signal; the run-level conclusion stays authoritative. A listing that
@@ -186,26 +188,24 @@ async function sleep(milliseconds) {
 }
 const sleepMs = sleep;
 
-async function dispatch(token, args) {
+export async function dispatch(token, args) {
   const channel = required(args, "channel");
   const sourceRef = required(args, "source-ref");
   const sourceSha = required(args, "source-sha");
   const requestId = required(args, "request-id");
-  const repoResponse = await request(token, `/repos/${SOURCE_REPOSITORY}`);
-  const repo = await repoResponse.json();
+  // These are independent reads at the fixed repository. Never dispatch until
+  // all four identities have been checked, including the moving source ref.
+  const read = async (path) => (await request(token, `/repos/${SOURCE_REPOSITORY}${path}`)).json();
+  const [repo, commit, workflow, controlCommit] = await Promise.all([
+    read(""),
+    read(`/commits/${encodeURIComponent(sourceRef)}`),
+    read(`/actions/workflows/${WORKER_WORKFLOW_ID}`),
+    read(`/commits/${encodeURIComponent(WORKER_CONTROL_REF)}`),
+  ]);
   invariant(String(repo.id) === SOURCE_REPOSITORY_ID && repo.full_name === SOURCE_REPOSITORY, "Private source repository identity mismatch.");
-  const commitResponse = await request(token, `/repos/${SOURCE_REPOSITORY}/commits/${encodeURIComponent(sourceRef)}`);
-  const commit = await commitResponse.json();
   invariant(commit.sha === sourceSha, "source_ref no longer resolves to the approved source_sha.");
-  const workflowResponse = await request(token, `/repos/${SOURCE_REPOSITORY}/actions/workflows/${WORKER_WORKFLOW_ID}`);
-  const workflow = await workflowResponse.json();
   invariant(String(workflow.id) === WORKER_WORKFLOW_ID, "Private worker workflow ID mismatch.");
   invariant(workflow.path === WORKER_WORKFLOW_PATH && workflow.state === "active", "Private worker workflow identity is not active.");
-  const controlResponse = await request(
-    token,
-    `/repos/${SOURCE_REPOSITORY}/commits/${encodeURIComponent(WORKER_CONTROL_REF)}`,
-  );
-  const controlCommit = await controlResponse.json();
   invariant(controlCommit.sha === WORKER_CONTROL_SHA, "Pinned private worker-control ref moved away from its reviewed SHA.");
   const inputNames = [
     "relay-url", "clerk-publishable-key", "clerk-jwt-template", "clerk-cli-oauth-client-id",
@@ -245,7 +245,7 @@ async function dispatch(token, args) {
   process.stdout.write(`Dispatched exact private worker run ${result.workflow_run_id}; private logs will not be retrieved.\n`);
 }
 
-export async function waitForRun(token, args, { sleep = sleepMs } = {}) {
+export async function waitForRun(token, args, { sleep = sleepMs, now = Date.now } = {}) {
   const runId = required(args, "worker-run-id");
   const expected = {
     runId,
@@ -253,30 +253,34 @@ export async function waitForRun(token, args, { sleep = sleepMs } = {}) {
     sourceSha: required(args, "source-sha"),
     title: `release-worker / ${required(args, "channel")} / ${required(args, "desktop-targets")} / ${required(args, "runtime-targets")} / ${required(args, "request-id")}`,
   };
-  const timeoutAt = Date.now() + Number(args.get("timeout-seconds") ?? "2700") * 1000;
+  const timeoutAt = now() + Number(args.get("timeout-seconds") ?? "2700") * 1000;
   const titleSettlementDeadline = Math.min(
     timeoutAt,
-    Date.now() + WORKER_RUN_TITLE_SETTLEMENT_MS,
+    now() + WORKER_RUN_TITLE_SETTLEMENT_MS,
   );
-  let run;
-  while (Date.now() < timeoutAt) {
+  let nextJobsAt = 0;
+  const pause = async () => {
+    const delay = Math.min(runPollMs, timeoutAt - now());
+    if (delay > 0) await sleep(delay);
+  };
+  while (now() < timeoutAt) {
     const response = await request(token, `/repos/${SOURCE_REPOSITORY}/actions/runs/${runId}`, {}, [200, 404]);
     // A run dispatched a moment ago can briefly read as missing (run 45606000656 failed on exactly this
     // and left its worker running). Only the settlement window tolerates it; a later 404 stays an error.
     if (response.status === 404) {
-      invariant(Date.now() < titleSettlementDeadline, "GitHub API request failed with HTTP 404; response body suppressed.");
+      invariant(now() < titleSettlementDeadline, "GitHub API request failed with HTTP 404; response body suppressed.");
       process.stdout.write("Worker run is not visible yet; retrying the bounded identity check.\n");
-      await sleep(5_000);
+      await pause();
       continue;
     }
-    run = await response.json();
+    const run = await response.json();
     const titleSettled = validatePolledRun(run, expected, {
-      now: Date.now(),
+      now: now(),
       titleSettlementDeadline,
     });
     if (!titleSettled) {
       process.stdout.write("Worker run title is still settling before execution; retrying the bounded identity check.\n");
-      await sleep(15_000);
+      await pause();
       continue;
     }
     if (run.status === "completed") {
@@ -290,14 +294,17 @@ export async function waitForRun(token, args, { sleep = sleepMs } = {}) {
       return;
     }
     invariant(["queued", "in_progress", "pending", "requested", "waiting"].includes(run.status), "Worker entered an unknown state.");
-    let fatal = null;
-    try {
-      fatal = await readFatalJob(token, runId);
-    } catch (error) {
-      process.stdout.write(`Worker job listing unavailable; continuing with run-level polling (${error instanceof Error ? error.message : "unknown error"}).\n`);
+    // Keep the large jobs listing at its old cadence while detecting run
+    // completion faster. Only a verified run may trigger a job lookup.
+    if (now() >= nextJobsAt) {
+      nextJobsAt = now() + jobsPollMs;
+      const fatal = await readFatalJob(token, runId).catch((error) => {
+        process.stdout.write(`Worker job listing unavailable; continuing with run-level polling (${error instanceof Error ? error.message : "unknown error"}).\n`);
+        return null;
+      });
+      if (fatal) reportFatalJob(fatal);
     }
-    if (fatal) reportFatalJob(fatal);
-    await sleep(15_000);
+    await pause();
   }
   appendFileSync(required(args, "github-output"), "complete=false\n", "utf8");
   process.stdout.write("Worker is still active; a fresh App token will continue the bounded wait.\n");

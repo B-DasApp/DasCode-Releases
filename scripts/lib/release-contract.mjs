@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 export const CONTROLLER_REPOSITORY = "B-DasApp/DasCode-Releases";
 export const CONTROLLER_REPOSITORY_ID = "1320700776";
@@ -392,16 +393,19 @@ export function parseSha256Sums(text) {
   return result;
 }
 
-export async function sha256File(path) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest("hex");
+// The installer has two independent digests. Stream it from disk only once.
+async function fileDigests(path, includeSha512 = false) {
+  const sha256 = createHash("sha256");
+  const sha512 = includeSha512 ? createHash("sha512") : undefined;
+  for await (const chunk of createReadStream(path)) {
+    sha256.update(chunk);
+    sha512?.update(chunk);
+  }
+  return { sha256: sha256.digest("hex"), sha512: sha512?.digest("base64") };
 }
 
-export async function sha512File(path) {
-  const hash = createHash("sha512");
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest("base64");
+export async function sha256File(path) {
+  return (await fileDigests(path)).sha256;
 }
 
 function yamlScalar(value) {
@@ -503,14 +507,9 @@ function listFiles(root) {
   return files.sort();
 }
 
-function inspectTar(mode, path) {
-  const inspector = resolve(fileURLToPath(new URL("../inspect-tar.py", import.meta.url)));
-  return JSON.parse(execFileSync("python3", [inspector, mode, path], {
-    encoding: "utf8",
-    maxBuffer: 2 * 1024 * 1024,
-    timeout: 120_000,
-  }));
-}
+const inspector = fileURLToPath(new URL("../inspect-tar.py", import.meta.url));
+const inspectOptions = { encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 120_000 };
+const execFileAsync = promisify(execFile);
 
 export function validateNpmMetadata(packageJson, expectedVersion) {
   invariant(isRecord(packageJson), "npm package.json must be an object.");
@@ -529,7 +528,7 @@ export function validateNpmMetadata(packageJson, expectedVersion) {
 }
 
 export function validateNpmArchive(path, expectedVersion, _expectedDesktopTargets) {
-  const inspected = inspectTar("npm", path);
+  const inspected = JSON.parse(execFileSync("python3", [inspector, "npm", path], inspectOptions));
   invariant(isRecord(inspected), "npm archive inspection is invalid.");
   exactKeys(inspected, ["packageJson", "launcherFiles"]);
   validateNpmMetadata(inspected.packageJson, expectedVersion);
@@ -610,8 +609,9 @@ export function validateWebReleaseMarker(marker, expected) {
   invariant(marker.sourceSha === expected.sourceSha, "Web release marker source SHA mismatch.");
 }
 
-export function validateWebArchive(path, expected) {
-  const inspected = inspectTar("web", path);
+async function validateWebArchive(path, expected) {
+  const { stdout } = await execFileAsync("python3", [inspector, "web", path], inspectOptions);
+  const inspected = JSON.parse(stdout);
   validateWebConfig(inspected.config);
   validateWebReleaseMarker(inspected.release, expected);
 }
@@ -643,23 +643,36 @@ export async function validateBundleDirectory(root, expected, { scope = "full", 
   for (const file of manifest.files) {
     invariant(sums.get(file.path) === file.sha256, `SHA256SUMS disagrees for ${file.path}.`);
   }
-  for (const file of payloads) {
+  if (scope === "metadata") return manifest;
+
+  async function verifyPayload(file) {
     const absolute = resolve(absoluteRoot, file.path);
     invariant(absolute.startsWith(`${absoluteRoot}${sep}`), `Bundle path escapes root: ${file.path}.`);
     const stat = lstatSync(absolute);
     invariant(stat.size === file.size, `File size mismatch for ${file.path}.`);
-    invariant((await sha256File(absolute)) === file.sha256, `File hash mismatch for ${file.path}.`);
-    if (file.sha512 !== undefined) invariant((await sha512File(absolute)) === file.sha512, `File SHA-512 mismatch for ${file.path}.`);
+    const digests = await fileDigests(absolute, file.sha512 !== undefined);
+    invariant(digests.sha256 === file.sha256, `File hash mismatch for ${file.path}.`);
+    invariant(digests.sha512 === file.sha512, `File SHA-512 mismatch for ${file.path}.`);
   }
-  if (scope === "metadata") return manifest;
+  // Only inspect a tarball after checking its own bytes. Web decompression
+  // can run on a second core while the controller hashes the native files.
+  const webFile = payloads.find((file) => file.role === "web-prebuilt");
+  async function verifyWeb() {
+    await verifyPayload(webFile);
+    await validateWebArchive(join(absoluteRoot, webFile.path), expected);
+  }
+  async function verifyRemaining() {
+    for (const file of payloads) {
+      if (file !== webFile) await verifyPayload(file);
+    }
+    const npmFile = payloads.find((file) => file.role === "npm-package");
+    validateNpmArchive(join(absoluteRoot, npmFile.path), expected.version, expected.desktopTargets);
+  }
+  await Promise.all([verifyWeb(), verifyRemaining()]);
   if (scope === "full") {
     const updaterFile = manifest.files.find((file) => file.role === "desktop-updater-manifest");
     validateWindowsUpdaterMetadata(readFileSync(join(absoluteRoot, updaterFile.path), "utf8"), manifest, absoluteRoot);
   }
-  const npmFile = manifest.files.find((file) => file.role === "npm-package");
-  const webFile = manifest.files.find((file) => file.role === "web-prebuilt");
-  validateNpmArchive(join(absoluteRoot, npmFile.path), expected.version, expected.desktopTargets);
-  validateWebArchive(join(absoluteRoot, webFile.path), expected);
   return manifest;
 }
 

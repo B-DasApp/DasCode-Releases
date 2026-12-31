@@ -12,6 +12,7 @@ function option(name) {
 async function main() {
   const result = await assignVerifiedVercelAlias({
     deploymentUrl: option("deployment-url"),
+    expectedDeploymentId: option("deployment-id"),
     domain: option("domain"),
     channel: option("channel"),
     token: process.env.VERCEL_TOKEN,
