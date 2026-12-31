@@ -2,9 +2,10 @@
 
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   releaseAssetNames,
-  releaseAssetPaths,
+  releaseAssetGroups,
   sha256File,
 } from "./lib/release-contract.mjs";
 import { fetchRead, readUntil } from "./lib/transient-retry.mjs";
@@ -59,7 +60,9 @@ async function listReleases(token) {
 }
 
 async function requireImmutableRelease(token, releaseId, tag) {
-  for (let attempt = 1; attempt <= 12; attempt += 1) {
+  // Catch fast propagation and keep the original 55-second observation window.
+  const delays = [1_000, 2_000, 2_000, ...Array(10).fill(5_000)];
+  for (let attempt = 0; ; attempt += 1) {
     const response = await api(token, `/repos/${repository}/releases/${releaseId}`);
     const release = await response.json();
     invariant(
@@ -67,7 +70,8 @@ async function requireImmutableRelease(token, releaseId, tag) {
       "Published release identity changed while verifying immutability.",
     );
     if (release.immutable === true) return;
-    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    if (attempt === delays.length) break;
+    await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
   }
   throw new Error(
     "Published release did not become immutable; verify the repository immutable-releases setting.",
@@ -107,16 +111,41 @@ async function requireReleaseTag(token, tag, target, createIfMissing) {
   );
 }
 
-async function main() {
-  const token = process.env.GITHUB_TOKEN;
+async function hashAssets(paths) {
+  const expected = new Map();
+  for (const path of paths) {
+    expected.set(basename(path), { digest: `sha256:${await sha256File(path)}`, size: statSync(path).size });
+  }
+  return expected;
+}
+
+// Never let an updater or checksum overtake an unfinished payload. After a
+// failure, drain already-started writes and leave reconciliation to a rerun.
+export async function uploadMissingAssets(groups, existing, upload) {
+  for (const group of groups) {
+    const pending = group.filter((path) => !existing.has(basename(path)));
+    let failed = false;
+    async function worker() {
+      while (!failed && pending.length) {
+        const path = pending.shift();
+        try {
+          await upload(path);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    }
+    const results = await Promise.allSettled(Array.from({ length: Math.min(3, pending.length) }, worker));
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
+  }
+}
+
+export async function publishGithubRelease({ token, root, tag, target, prerelease, makeLatest }) {
   invariant(token, "Missing workflow GitHub token.");
-  const root = option("bundle-dir");
   const manifest = JSON.parse(readFileSync(join(root, "release-manifest.json"), "utf8"));
-  const tag = option("tag");
-  const target = option("target");
   const title = `DasCode ${tag}`;
-  const prerelease = option("prerelease") === "true";
-  const makeLatest = option("make-latest") === "true";
   const macosNotice = manifest.files.some((file) => file.role.startsWith("desktop-macos-"))
     ? " macOS artifacts are unsigned manual-install previews; reliable automatic updates and native passkeys require a future signed and notarized build."
     : "";
@@ -125,12 +154,11 @@ async function main() {
   const repo = await repoResponse.json();
   invariant(String(repo.id) === "1320700776" && repo.full_name === repository, "Public release repository identity mismatch.");
   await requireReleaseTag(token, tag, target, true);
-  const assetPaths = releaseAssetPaths(root, manifest);
+  const groups = releaseAssetGroups(root, manifest);
+  const assetPaths = groups.flat();
   const names = releaseAssetNames(assetPaths);
   invariant(new Set(names.map((name) => name.toLowerCase())).size === names.length, "Release asset names collide.");
-  const expected = new Map();
-  for (const path of assetPaths) expected.set(basename(path), { digest: `sha256:${await sha256File(path)}`, size: statSync(path).size });
-  const releases = await listReleases(token);
+  const [expected, releases] = await Promise.all([hashAssets(assetPaths), listReleases(token)]);
   const matching = releases.filter((release) => release.tag_name === tag);
   invariant(matching.length <= 1, "Multiple releases unexpectedly share the requested tag.");
   let release = matching[0];
@@ -148,6 +176,8 @@ async function main() {
   invariant(uploadRoot === `https://uploads.github.com/repos/${repository}/releases/${release.id}/assets`, "Release upload URL mismatch.");
   const existingAssetsResponse = await api(token, `/repos/${repository}/releases/${release.id}/assets?per_page=100`);
   const existingAssets = await existingAssetsResponse.json();
+  const existing = new Set(existingAssets.map((asset) => asset.name));
+  invariant(existing.size === existingAssets.length, "Duplicate existing release asset.");
   for (const asset of existingAssets) {
     const wanted = expected.get(asset.name);
     invariant(wanted && asset.state === "uploaded", "Existing release has an unexpected or incomplete asset.");
@@ -160,19 +190,20 @@ async function main() {
     process.stdout.write(`Existing published release ${tag} exactly matches the verified contract.\n`);
     return;
   }
-  for (const path of assetPaths) {
-    if (existingAssets.some((asset) => asset.name === basename(path))) continue;
+  await uploadMissingAssets(groups, existing, async (path) => {
     const stream = createReadStream(path);
-    await api(token, `${uploadRoot}?name=${encodeURIComponent(basename(path))}`, {
+    const response = await api(token, `${uploadRoot}?name=${encodeURIComponent(basename(path))}`, {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream", "Content-Length": String(statSync(path).size) },
       body: stream,
       duplex: "half",
     }, [201]);
-  }
+    await response.body?.cancel();
+  });
   const assetsResponse = await api(token, `/repos/${repository}/releases/${release.id}/assets?per_page=100`);
   const assets = await assetsResponse.json();
   invariant(assets.length === expected.size, "Draft release asset count mismatch.");
+  invariant(new Set(assets.map((asset) => asset.name)).size === expected.size, "Duplicate draft release asset.");
   for (const asset of assets) {
     const wanted = expected.get(asset.name);
     invariant(wanted && asset.state === "uploaded", "Draft release has an unexpected asset.");
@@ -190,7 +221,18 @@ async function main() {
   process.stdout.write(`Published immutable GitHub release ${tag}.\n`);
 }
 
-main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    await publishGithubRelease({
+      token: process.env.GITHUB_TOKEN,
+      root: option("bundle-dir"),
+      tag: option("tag"),
+      target: option("target"),
+      prerelease: option("prerelease") === "true",
+      makeLatest: option("make-latest") === "true",
+    });
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  }
+}

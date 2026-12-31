@@ -53,7 +53,7 @@ function validateVercelDeploymentInput({ deploymentUrl, teamId, projectId }) {
 
 export function validateVercelDeployment(deployment, expected) {
   invariant(isRecord(deployment), "Vercel returned an invalid deployment record.");
-  invariant(deploymentIdPattern.test(deployment.id), "Vercel deployment ID is invalid.");
+  invariant(typeof deployment.id === "string" && deploymentIdPattern.test(deployment.id), "Vercel deployment ID is invalid.");
   invariant(deployment.url === expected.deploymentHost, "Vercel deployment hostname mismatch.");
   invariant(deployment.readyState === "READY" && deployment.status === "READY", "Vercel deployment is not ready.");
   invariant(deployment.target === "production", "Vercel deployment is not a production deployment.");
@@ -216,6 +216,7 @@ async function fetchReleaseMarker({ fetchImpl, deploymentUrl, bypassSecret, veri
 
 export async function verifyProtectedVercelDeployment({
   deploymentUrl,
+  expectedDeploymentId,
   channel,
   version,
   sourceSha,
@@ -246,6 +247,9 @@ export async function verifyProtectedVercelDeployment({
   });
   const deployment = await responseJson(deploymentResponse, "Vercel returned invalid deployment metadata.");
   const deploymentId = validateVercelDeployment(deployment, expected);
+  if (expectedDeploymentId !== undefined) {
+    invariant(deploymentId === expectedDeploymentId, "Staged Vercel deployment ID mismatch.");
+  }
   const bypassSecret = await resolveAutomationBypass({ fetchImpl, token, teamId, projectId });
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -267,6 +271,7 @@ export async function verifyProtectedVercelDeployment({
 
 export async function assignVerifiedVercelAlias({
   deploymentUrl,
+  expectedDeploymentId,
   domain,
   channel,
   token,
@@ -284,6 +289,7 @@ export async function assignVerifiedVercelAlias({
     statuses: [200],
   });
   const deploymentId = validateVercelDeployment(await deploymentResponse.json(), expected);
+  invariant(deploymentId === expectedDeploymentId, "Staged Vercel deployment ID mismatch.");
   const aliasPath = `/v2/deployments/${encodeURIComponent(deploymentId)}/aliases`;
   const assignmentResponse = await api({
     fetchImpl,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // Credential-free, read-only check of what users can actually fetch after every publish stage:
-// the immutable GitHub release against the verified bundle, then the hosted web identity. The npm
+// the immutable GitHub release against the verified bundle and the hosted web identity. The npm
 // registry is verified by the publish jobs through verify-npm-publication.mjs.
 
 import { createHash } from "node:crypto";
@@ -54,9 +54,7 @@ export function verifyReleaseAssets({ release, manifest, sumsText }) {
   return expectedNames.length;
 }
 
-export async function verifyPublication({ bundleDir, token, fetchImpl, sleep, hostedOptions = {} }) {
-  const manifest = JSON.parse(readFileSync(join(bundleDir, "release-manifest.json"), "utf8"));
-  const sumsText = readFileSync(join(bundleDir, "SHA256SUMS"), "utf8");
+async function verifyGithubRelease({ manifest, sumsText, token, fetchImpl, sleep }) {
   const response = await fetchRead(
     `https://api.github.com/repos/${CONTROLLER_REPOSITORY}/releases/tags/${encodeURIComponent(manifest.release.tag)}`,
     {
@@ -70,8 +68,12 @@ export async function verifyPublication({ bundleDir, token, fetchImpl, sleep, ho
     { fetchImpl, sleep, timeoutMs: 30_000 },
   );
   invariant(response.status === 200, `Published release lookup returned HTTP ${response.status}.`);
-  const count = verifyReleaseAssets({ release: await response.json(), manifest, sumsText });
+  return verifyReleaseAssets({ release: await response.json(), manifest, sumsText });
+}
 
+export async function verifyPublication({ bundleDir, token, fetchImpl, sleep, hostedOptions = {} }) {
+  const manifest = JSON.parse(readFileSync(join(bundleDir, "release-manifest.json"), "utf8"));
+  const sumsText = readFileSync(join(bundleDir, "SHA256SUMS"), "utf8");
   const identity = {
     channel: manifest.channel,
     version: manifest.release.version,
@@ -83,7 +85,10 @@ export async function verifyPublication({ bundleDir, token, fetchImpl, sleep, ho
   };
   const origins = [`https://${manifest.release.hostedDomain}`];
   if (manifest.channel === "stable") origins.push("https://code.bclouder.dev");
-  for (const origin of origins) await verifyHostedMarker({ origin, ...identity });
+  const [count] = await Promise.all([
+    verifyGithubRelease({ manifest, sumsText, token, fetchImpl, sleep }),
+    ...origins.map((origin) => verifyHostedMarker({ origin, ...identity })),
+  ]);
   return { assets: count, origins };
 }
 

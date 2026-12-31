@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { appendFileSync } from "node:fs";
 import { verifyProtectedVercelDeployment } from "./lib/vercel-release.mjs";
 
 function option(name) {
@@ -10,8 +11,14 @@ function option(name) {
 }
 
 async function main() {
+  const staging = process.argv.includes("--github-output");
+  const deploymentUrl = option("deployment-url");
+  if (!/^https:\/\/[a-z0-9-]+\.vercel\.app$/u.test(deploymentUrl)) {
+    throw new Error("Expected an exact generated deployment origin.");
+  }
   const result = await verifyProtectedVercelDeployment({
-    deploymentUrl: option("deployment-url"),
+    deploymentUrl,
+    expectedDeploymentId: staging ? undefined : option("deployment-id"),
     channel: option("channel"),
     version: option("version"),
     sourceSha: option("source-sha"),
@@ -20,6 +27,9 @@ async function main() {
     teamId: process.env.VERCEL_ORG_ID,
     projectId: process.env.VERCEL_PROJECT_ID,
   });
+  if (staging) {
+    appendFileSync(option("github-output"), `deployment_url=${deploymentUrl}\ndeployment_id=${result.deploymentId}\n`, "utf8");
+  }
   process.stdout.write(`Verified protected Vercel deployment ${result.deploymentId}.\n`);
 }
 

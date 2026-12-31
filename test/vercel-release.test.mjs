@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   assignVerifiedVercelAlias,
   validateVercelReleaseInput,
@@ -9,6 +14,7 @@ import {
 const input = {
   deploymentUrl: "https://dascode-abc123.vercel.app",
   domain: "nightly.code.bclouder.dev",
+  expectedDeploymentId: "dpl_abcdefghijklmnop",
   channel: "nightly",
   token: "secret-token",
   teamId: "team_abcdefghijklmnop",
@@ -403,4 +409,50 @@ test("does not expose Vercel secrets in protected-verification errors", async ()
     verifyProtectedVercelDeployment({ ...verificationInput, fetchImpl }),
     (error) => error.message === "Vercel API returned HTTP 403; body suppressed." && !error.message.includes(input.token),
   );
+});
+
+test("a changed deployment ID stops reverification and alias assignment before any mutation", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push(init.method);
+    return response(200, deployment({ id: "dpl_otherdeployment" }));
+  };
+  await assert.rejects(verifyProtectedVercelDeployment({ ...verificationInput, fetchImpl }), /deployment ID mismatch/);
+  await assert.rejects(assignVerifiedVercelAlias({ ...input, fetchImpl }), /deployment ID mismatch/);
+  await assert.rejects(assignVerifiedVercelAlias({ ...input, expectedDeploymentId: undefined, fetchImpl }), /deployment ID mismatch/);
+  assert.deepEqual(calls, ["GET", "GET", "GET"]);
+});
+
+test("the stage handoff exports only the verified origin and ID and promotion checks the ID again", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "web-stage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, "github-output");
+  const fixture = join(root, "fixture.mjs");
+  const bypass = "B".repeat(32);
+  writeFileSync(fixture, `
+    globalThis.fetch = async (url, init) => {
+      if (url.pathname.startsWith("/v13/deployments/")) return Response.json(${JSON.stringify(deployment())});
+      if (url.pathname.startsWith("/v9/projects/")) return Response.json(${JSON.stringify({
+        id: input.projectId, accountId: input.teamId, protectionBypass: bypassRecord(bypass),
+      })});
+      if (url.pathname === "/__dascode/release.json" && init.headers["x-vercel-protection-bypass"] === "${bypass}") {
+        return Response.json(${JSON.stringify(marker)});
+      }
+      throw new Error("Unexpected request");
+    };
+  `);
+  const verify = (...args) => spawnSync(process.execPath, [
+    "--import", fixture, fileURLToPath(new URL("../scripts/verify-vercel-deployment.mjs", import.meta.url)),
+    "--deployment-url", input.deploymentUrl, "--channel", input.channel,
+    "--version", marker.version, "--source-sha", marker.sourceSha, "--verification-key", "fixture", ...args,
+  ], {
+    env: { VERCEL_TOKEN: input.token, VERCEL_ORG_ID: input.teamId, VERCEL_PROJECT_ID: input.projectId },
+    encoding: "utf8", timeout: 5_000,
+  });
+  const stage = verify("--github-output", output);
+  assert.equal(stage.status, 0, stage.stderr);
+  assert.equal(readFileSync(output, "utf8"), `deployment_url=${input.deploymentUrl}\ndeployment_id=${input.expectedDeploymentId}\n`);
+  assert.equal(verify("--deployment-id", input.expectedDeploymentId).status, 0);
+  assert.equal(verify("--deployment-id", "dpl_otherdeployment").status, 1);
+  assert.equal(verify().status, 1);
 });

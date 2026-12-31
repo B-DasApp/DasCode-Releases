@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 export const CONTROLLER_REPOSITORY = "B-DasApp/DasCode-Releases";
 export const CONTROLLER_REPOSITORY_ID = "1320700776";
@@ -12,7 +13,7 @@ export const WORKER_WORKFLOW_PATH = ".github/workflows/release.yml";
 export const WORKER_IMPLEMENTATION_PATH = ".github/workflows/release-worker.yml";
 export const WORKER_WORKFLOW_ID = "244380781";
 export const WORKER_CONTROL_REF = "refs/heads/dascode/release-worker-controller";
-export const WORKER_CONTROL_SHA = "c28f38a141761d5c1f10a530cf423caf44f99a16";
+export const WORKER_CONTROL_SHA = "01a4144cabab1258651dd4bd73445e35b239ec4e";
 export const NPM_PACKAGE_NAME = "@das-org/dascode";
 export const NPM_REPOSITORY_URL =
   "git+https://github.com/B-DasApp/DasCode-Releases.git";
@@ -191,7 +192,7 @@ export function releaseAssetNames(paths) {
   return paths.map((path) => basename(path));
 }
 
-export function releaseAssetPaths(root, manifest) {
+export function releaseAssetGroups(root, manifest) {
   const entries = [
     { path: join(root, "release-manifest.json"), role: "release-metadata" },
     { path: join(root, "SHA256SUMS"), role: "release-metadata" },
@@ -199,16 +200,17 @@ export function releaseAssetPaths(root, manifest) {
       .filter((file) => file.role.startsWith("desktop-") || file.role === "cli-archive")
       .map((file) => ({ path: join(root, file.path), role: file.role })),
   ];
+  const groups = [];
   for (const entry of entries) {
-    invariant(releaseAssetRoleOrder.has(entry.role), `Unsupported public release asset role: ${entry.role}.`);
+    const priority = releaseAssetRoleOrder.get(entry.role);
+    invariant(priority !== undefined, `Unsupported public release asset role: ${entry.role}.`);
+    (groups[priority] ??= []).push(entry.path);
   }
-  return entries
-    .sort((left, right) => {
-      const priority = releaseAssetRoleOrder.get(left.role) - releaseAssetRoleOrder.get(right.role);
-      if (priority !== 0) return priority;
-      return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
-    })
-    .map((entry) => entry.path);
+  return groups.filter(Boolean).map((group) => group.sort());
+}
+
+export function releaseAssetPaths(root, manifest) {
+  return releaseAssetGroups(root, manifest).flat();
 }
 
 function validatePath(path) {
@@ -391,16 +393,19 @@ export function parseSha256Sums(text) {
   return result;
 }
 
-export async function sha256File(path) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest("hex");
+// The installer has two independent digests. Stream it from disk only once.
+async function fileDigests(path, includeSha512 = false) {
+  const sha256 = createHash("sha256");
+  const sha512 = includeSha512 ? createHash("sha512") : undefined;
+  for await (const chunk of createReadStream(path)) {
+    sha256.update(chunk);
+    sha512?.update(chunk);
+  }
+  return { sha256: sha256.digest("hex"), sha512: sha512?.digest("base64") };
 }
 
-export async function sha512File(path) {
-  const hash = createHash("sha512");
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest("base64");
+export async function sha256File(path) {
+  return (await fileDigests(path)).sha256;
 }
 
 function yamlScalar(value) {
@@ -502,14 +507,9 @@ function listFiles(root) {
   return files.sort();
 }
 
-function inspectTar(mode, path) {
-  const inspector = resolve(fileURLToPath(new URL("../inspect-tar.py", import.meta.url)));
-  return JSON.parse(execFileSync("python3", [inspector, mode, path], {
-    encoding: "utf8",
-    maxBuffer: 2 * 1024 * 1024,
-    timeout: 120_000,
-  }));
-}
+const inspector = fileURLToPath(new URL("../inspect-tar.py", import.meta.url));
+const inspectOptions = { encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 120_000 };
+const execFileAsync = promisify(execFile);
 
 export function validateNpmMetadata(packageJson, expectedVersion) {
   invariant(isRecord(packageJson), "npm package.json must be an object.");
@@ -528,7 +528,7 @@ export function validateNpmMetadata(packageJson, expectedVersion) {
 }
 
 export function validateNpmArchive(path, expectedVersion, _expectedDesktopTargets) {
-  const inspected = inspectTar("npm", path);
+  const inspected = JSON.parse(execFileSync("python3", [inspector, "npm", path], inspectOptions));
   invariant(isRecord(inspected), "npm archive inspection is invalid.");
   exactKeys(inspected, ["packageJson", "launcherFiles"]);
   validateNpmMetadata(inspected.packageJson, expectedVersion);
@@ -609,13 +609,17 @@ export function validateWebReleaseMarker(marker, expected) {
   invariant(marker.sourceSha === expected.sourceSha, "Web release marker source SHA mismatch.");
 }
 
-export function validateWebArchive(path, expected) {
-  const inspected = inspectTar("web", path);
+async function validateWebArchive(path, expected) {
+  const { stdout } = await execFileAsync("python3", [inspector, "web", path], inspectOptions);
+  const inspected = JSON.parse(stdout);
   validateWebConfig(inspected.config);
   validateWebReleaseMarker(inspected.release, expected);
 }
 
-export async function validateBundleDirectory(root, expected) {
+// Acquisition and GitHub publication always verify every payload. Smaller
+// downloads must be bound to the exact checksum list from full acquisition.
+export async function validateBundleDirectory(root, expected, { scope = "full", sumsSha256 } = {}) {
+  invariant(["full", "inputs", "metadata"].includes(scope), "Unknown bundle scope.");
   const absoluteRoot = resolve(root);
   const actualFiles = listFiles(absoluteRoot);
   invariant(actualFiles.includes("release-manifest.json"), "Bundle has no release-manifest.json.");
@@ -624,26 +628,51 @@ export async function validateBundleDirectory(root, expected) {
     JSON.parse(readFileSync(join(absoluteRoot, "release-manifest.json"), "utf8")),
     expected,
   );
-  const sums = parseSha256Sums(readFileSync(join(absoluteRoot, "SHA256SUMS"), "utf8"));
-  const expectedFiles = ["SHA256SUMS", "release-manifest.json", ...manifest.files.map((file) => file.path)].sort();
+  const sumsBytes = readFileSync(join(absoluteRoot, "SHA256SUMS"));
+  if (scope !== "full" || sumsSha256 !== undefined) {
+    invariant(createHash("sha256").update(sumsBytes).digest("hex") === sumsSha256, "Acquired SHA256SUMS digest mismatch.");
+  }
+  const sums = parseSha256Sums(sumsBytes.toString("utf8"));
+  const payloads = manifest.files.filter((file) =>
+    scope === "full" || (scope === "inputs" && ["npm-package", "web-prebuilt"].includes(file.role)),
+  );
+  const expectedFiles = ["SHA256SUMS", "release-manifest.json", ...payloads.map((file) => file.path)].sort();
   invariant(JSON.stringify(actualFiles) === JSON.stringify(expectedFiles), "Bundle contains missing or unlisted files.");
   invariant(sums.size === manifest.files.length + 1, "SHA256SUMS file count mismatch.");
   invariant(sums.get("release-manifest.json") === await sha256File(join(absoluteRoot, "release-manifest.json")), "Manifest checksum mismatch.");
   for (const file of manifest.files) {
     invariant(sums.get(file.path) === file.sha256, `SHA256SUMS disagrees for ${file.path}.`);
+  }
+  if (scope === "metadata") return manifest;
+
+  async function verifyPayload(file) {
     const absolute = resolve(absoluteRoot, file.path);
     invariant(absolute.startsWith(`${absoluteRoot}${sep}`), `Bundle path escapes root: ${file.path}.`);
     const stat = lstatSync(absolute);
     invariant(stat.size === file.size, `File size mismatch for ${file.path}.`);
-    invariant((await sha256File(absolute)) === file.sha256, `File hash mismatch for ${file.path}.`);
-    if (file.sha512 !== undefined) invariant((await sha512File(absolute)) === file.sha512, `File SHA-512 mismatch for ${file.path}.`);
+    const digests = await fileDigests(absolute, file.sha512 !== undefined);
+    invariant(digests.sha256 === file.sha256, `File hash mismatch for ${file.path}.`);
+    invariant(digests.sha512 === file.sha512, `File SHA-512 mismatch for ${file.path}.`);
   }
-  const updaterFile = manifest.files.find((file) => file.role === "desktop-updater-manifest");
-  validateWindowsUpdaterMetadata(readFileSync(join(absoluteRoot, updaterFile.path), "utf8"), manifest, absoluteRoot);
-  const npmFile = manifest.files.find((file) => file.role === "npm-package");
-  const webFile = manifest.files.find((file) => file.role === "web-prebuilt");
-  validateNpmArchive(join(absoluteRoot, npmFile.path), expected.version, expected.desktopTargets);
-  validateWebArchive(join(absoluteRoot, webFile.path), expected);
+  // Only inspect a tarball after checking its own bytes. Web decompression
+  // can run on a second core while the controller hashes the native files.
+  const webFile = payloads.find((file) => file.role === "web-prebuilt");
+  async function verifyWeb() {
+    await verifyPayload(webFile);
+    await validateWebArchive(join(absoluteRoot, webFile.path), expected);
+  }
+  async function verifyRemaining() {
+    for (const file of payloads) {
+      if (file !== webFile) await verifyPayload(file);
+    }
+    const npmFile = payloads.find((file) => file.role === "npm-package");
+    validateNpmArchive(join(absoluteRoot, npmFile.path), expected.version, expected.desktopTargets);
+  }
+  await Promise.all([verifyWeb(), verifyRemaining()]);
+  if (scope === "full") {
+    const updaterFile = manifest.files.find((file) => file.role === "desktop-updater-manifest");
+    validateWindowsUpdaterMetadata(readFileSync(join(absoluteRoot, updaterFile.path), "utf8"), manifest, absoluteRoot);
+  }
   return manifest;
 }
 

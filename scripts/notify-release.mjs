@@ -15,7 +15,8 @@ const stageOrder = [
   ["approve", "Human approval"],
   ["publish-github", "Publish desktop release"],
   ["publish-npm", "Publish npm package"],
-  ["publish-web", "Deploy hosted web"],
+  ["stage-web", "Stage hosted web"],
+  ["publish-web", "Promote hosted web"],
   ["verify-publication", "Verify publication"],
 ];
 
