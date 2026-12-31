@@ -566,7 +566,7 @@ jobs:
           mkdir -p "$deploy_root/.vercel"
           DEPLOY_ROOT="$deploy_root" node -e 'const fs=require("fs"),p=process.env.DEPLOY_ROOT+"/.vercel/project.json";fs.writeFileSync(p,JSON.stringify({orgId:process.env.VERCEL_ORG_ID,projectId:process.env.VERCEL_PROJECT_ID})+"\n",{mode:0o600})'
           export NO_COLOR=1 NPM_CONFIG_IGNORE_SCRIPTS=true
-          deployment_url="$(./node_modules/.bin/vercel deploy "$deploy_root" --prebuilt --prod --skip-domain --archive=tgz --yes --token "$VERCEL_TOKEN" | tail -n 1)"
+          deployment_url="$(./node_modules/@vercel/vc-native-linux-x64/bin/vercel deploy "$deploy_root" --prebuilt --prod --skip-domain --archive=tgz --yes --token "$VERCEL_TOKEN" | tail -n 1)"
           [[ "$deployment_url" =~ ^https://[A-Za-z0-9-]+\.vercel\.app$ ]]
 
           node scripts/verify-vercel-deployment.mjs \

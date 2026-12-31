@@ -204,12 +204,19 @@ def main() -> None:
         raise SystemExit("all release-controller files must have an explicit code owner")
 
     package = json.loads(Path("package.json").read_text(encoding="utf-8"))
-    if package.get("overrides", {}).get("tar") != "7.5.22":
-        raise SystemExit("the Vercel archive dependency must remain on patched tar 7.5.22")
+    cli = "@vercel/vc-native-linux-x64"
+    if package.get("devDependencies") != {cli: "69.12.0"} or package.get("dependencies"):
+        raise SystemExit("use only the pinned native Vercel CLI for the Ubuntu x64 runner")
+    if f"./node_modules/{cli}/bin/vercel deploy" not in stage_web:
+        raise SystemExit("stage web must use the locked native CLI")
 
-    lockfile = Path("package-lock.json")
-    if not lockfile.is_file() or '"lockfileVersion": 3' not in lockfile.read_text(encoding="utf-8"):
-        raise SystemExit("release tools must use the committed npm lockfile v3")
+    lock = json.loads(Path("package-lock.json").read_text(encoding="utf-8"))
+    packages = lock["packages"]
+    binary = packages[f"node_modules/{cli}"]
+    if (lock["lockfileVersion"] != 3 or len(packages) != 2 or
+            binary["version"] != package["devDependencies"][cli] or
+            not binary["integrity"].startswith("sha512-")):
+        raise SystemExit("lock only the exact native CLI with SHA-512 integrity")
 
 
 if __name__ == "__main__":

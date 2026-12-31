@@ -121,10 +121,10 @@ It also requires the packed Windows resource monitor in every channel and adds t
 resource monitor only when `windows-macos` is selected, then rechecks that exact inventory after
 canonical repacking.
 The controller uses npm `11.16.0`, bundled with pinned Node `24.18.0`, both to canonicalize and to
-publish. Vercel `59.1.3` is installed from the committed integrity lockfile with lifecycle scripts
-disabled, and its compatible `tar` dependency is overridden to patched `7.5.22`. Its upstream package
-currently reports advisories predominantly in dormant framework/build adapters, plus advisories in
-the CLI's pinned HTTP client for which Vercel exposes no compatible patched release. The controller
+publish. The Ubuntu x64 runner installs only the native Vercel CLI
+(`@vercel/vc-native-linux-x64` version `69.12.0`) from the integrity lockfile with lifecycle
+scripts disabled. This avoids installing framework adapters for a prebuilt static upload.
+Use Linux x64 with glibc for local installation checks. The controller
 never runs `vercel build`, rejects functions and source configuration, gives the CLI only a
 controller-validated Build Output v3 static tree, and permits its network client to address only the
 fixed Vercel HTTPS service. Canonical npm
